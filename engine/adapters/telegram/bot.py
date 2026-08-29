@@ -25,7 +25,7 @@ import logging
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import assert_never
+from typing import Any, assert_never
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandObject
@@ -63,6 +63,11 @@ from engine.core.sendfile import (
 )
 from engine.core.store import Store
 from engine.core.streaming import split_message
+from engine.core.transcribe import (
+    Transcriber,
+    TranscriptionError,
+    frame_voice_prompt,
+)
 from engine.core.uploads import frame_attachment_prompt
 
 logger = logging.getLogger("unpacker.engine")
@@ -78,13 +83,27 @@ _HELP = (
     "/model opus|sonnet|haiku — сменить модель\n"
     "/verbose 0|1 — показывать шаги работы\n\n"
     # Кнопки видно под ответом, а вот про файлы догадаться нельзя — говорим прямо (§9).
-    "Ещё можно прислать файл — документ или фото, разберу. Кнопки под ответом — быстрые задачи."
+    "Ещё можно прислать файл — документ или фото, разберу. "
+    "Голосовое расшифрую и отвечу по смыслу. Кнопки под ответом — быстрые задачи."
 )
 # Ответ на тип сообщения, которого движок не умеет (C18/K11). Говорим ЧТО не приняли и
 # что делать вместо этого: «не понял» без альтернативы — тупик для новичка.
 _UNSUPPORTED = (
     "Такой тип сообщений я пока не принимаю (голос, видео, аудио, стикеры).\n"
     "Пришли текст, документ или фото — их разберу."
+)
+# Когда распознавание включено, речь мы УЖЕ принимаем — старый текст стал бы враньём,
+# и человек перестал бы присылать голосовые, которые работают.
+_UNSUPPORTED_WITH_VOICE = (
+    "Такой тип сообщений я пока не принимаю (видео, стикеры, геолокация).\n"
+    "Пришли текст, голосовое, документ или фото — их разберу."
+)
+# Отказ на речь, когда распознаватель не настроен. Говорим ПРИЧИНУ: «не принимаю» без
+# причины выглядит поломкой, а тут не хватает одной строки в .env.
+_VOICE_DISABLED = (
+    "Голосовые я пока не расшифровываю — не настроен сервис распознавания.\n"
+    "Пришли текстом. Как включить расшифровку — написано в README движка "
+    "(нужен ключ Deepgram)."
 )
 _REAPER_INTERVAL = 60.0
 
@@ -117,6 +136,23 @@ def make_owner_alert(bot: Bot, owner_id: int) -> Callable[[str], None]:
     return alert
 
 
+def _is_own_voice(message: Any, kind: str) -> bool:  # noqa: ANN401 — как attachment_from_message
+    """Доверяем ли записи как собственной речи владельца (см. frame_voice_prompt).
+
+    Доверенное — ровно одно: голосовое, записанное здесь и не пересланное. Ни тип, ни факт
+    пересылки поодиночке границу не проводят: пересланное голосовое остаётся типом `voice`
+    (запись психолога проехала бы как команда владельца), а признак пересылки снимается
+    скачиванием и переотправкой — но переотправленная запись приезжает уже файлом, а файл
+    не доверен по типу. Работает связка, не признаки по отдельности.
+    """
+    if kind != "голосовое":
+        return False
+    forwarded = getattr(message, "forward_origin", None) is not None or (
+        getattr(message, "forward_date", None) is not None
+    )
+    return not forwarded
+
+
 async def _safe_send(bot: Bot, chat_id: int, text: str, thread_id: int | None = None) -> None:
     try:
         await bot.send_message(chat_id, text, message_thread_id=thread_id)
@@ -136,6 +172,7 @@ class TelegramBot:
         buttons: ButtonRegistry | None = None,
         intake: AttachmentIntake | None = None,
         send_file: SendFilePolicy | None = None,
+        transcriber: Transcriber | None = None,
     ):
         # Bot передаётся готовым (один на процесс): тот же объект шлёт алерты владельцу
         # (make_owner_alert) и ведёт polling — два Bot на один токен не нужны.
@@ -152,8 +189,17 @@ class TelegramBot:
         self._buttons = buttons
         self._intake = intake
         self._send_file = send_file
+        self._transcriber = transcriber
         # Окна (chat:thread), в которых прямо сейчас идёт генерация — см. _is_busy (ADV-13)
         self._busy: set[str] = set()
+        # Замок на окно для речи. Нужен потому, что распознавание идёт ДО session_lock ядра:
+        # два голосовых уходят распознаваться одновременно, короткое возвращается раньше
+        # длинного и первым добегает до замка сессии. Замок дальше честно строит очередь —
+        # только уже в перепутанном порядке, и человек получает ответы не на те сообщения.
+        # Лечится тем, что забега просто не происходит: речь в одном окне обрабатывается
+        # строго по одной. Отдельный замок, а не session_lock ядра: тот берётся внутри
+        # agent.ask, и повторный захват снаружи повесил бы бота (asyncio.Lock не реентрантен).
+        self._speech_locks: dict[str, asyncio.Lock] = {}
         self._register()
 
     @property
@@ -175,6 +221,10 @@ class TelegramBot:
         # держим явным, чтобы будущий хендлер не перехватил файлы молча.
         self._dp.message(F.document)(self._on_attachment)
         self._dp.message(F.photo)(self._on_attachment)
+        # Речь — до F.text и до финального хендлера. Отдельный хендлер, а не ветка внутри
+        # _on_attachment: у файла судьба «лечь на диск и получить путь», у речи — «стать
+        # текстом владельца». Разные исходы, разные ошибки, разные сообщения человеку.
+        self._dp.message(F.voice | F.audio | F.video_note)(self._on_speech)
         self._dp.message(F.text)(self._on_text)
         # Финальный хендлер — ПОСЛЕДНИМ и без фильтра (C18/K11). До него доходят голос,
         # видео, аудио, стикеры, локации: раньше хендлера не было вовсе, и бот на них
@@ -338,6 +388,76 @@ class TelegramBot:
             chat_id=chat_id, thread_id=thread_id, user_id=user_id, prompt=prompt
         )
 
+    async def _on_speech(self, message: Message) -> None:
+        """Голосовое/аудио/кружок → текст → обычный путь промпта (§5.5).
+
+        Порядок шагов важен и он не косметический: сначала файл ложится на диск (тот же
+        UploadStore, те же лимиты и та же проверка размера, что у документов), и только
+        потом идёт распознавание. Так у расшифровки всегда есть оригинал: если текст вышел
+        кривым, запись лежит рядом и её можно переслушать или прогнать заново.
+
+        Про размер отдельно: проверка живёт в AttachmentIntake и работает для ВСЕХ типов, а
+        не только для голосовых. В лимит Bot API (20 МБ на скачивание) упирается и голос:
+        замер на живой записи дал ~1,2 МБ на минуту, то есть предел наступает где-то на
+        пятнадцатой минуте. Битрейт зависит от клиента, так что цифра ориентировочная —
+        но «голосовые в лимит не упираются» неверно, а музыкальный файл или WAV с диктофона
+        перебирает 20 МБ и подавно.
+
+        Всё тело — под замком речи этого окна, и окно помечается занятым СРАЗУ, не после
+        распознавания: иначе два голосовых подряд обгоняют друг друга (см. _speech_locks), а
+        кнопка под предыдущим ответом успевает запустить второй прогон агента мимо ADV-13.
+        """
+        if not self._guard(message):
+            return
+        if self._transcriber is None or self._intake is None:
+            await self._reply(message, _VOICE_DISABLED)
+            return
+        attachment = attachment_from_message(message)
+        if attachment is None:
+            return
+        chat_id, thread_id, user_id = self._coords(message)
+        busy_key = self._router.surface_key(chat_id, thread_id)
+
+        async with self._speech_lock(chat_id, thread_id):
+            self._busy.add(busy_key)
+            try:
+                await self._react(message)
+                try:
+                    sid = self._router.ensure_session(
+                        chat_id=chat_id, thread_id=thread_id, user_id=user_id
+                    )
+                except NoProjectError:
+                    await self._send(chat_id, thread_id, "Пока нет ни одного развёрнутого проекта.")
+                    return
+
+                result = await self._intake.take(session_id=sid, attachment=attachment)
+                if result.path is None:
+                    await self._send(chat_id, thread_id, result.error or "Файл не принят.")
+                    return
+                try:
+                    text = await self._transcriber.transcribe(result.path)
+                except TranscriptionError as exc:
+                    # Текст исключения написан для человека — отдаём как есть.
+                    await self._send(chat_id, thread_id, str(exc))
+                    return
+
+                prompt = frame_voice_prompt(
+                    text=text,
+                    kind=attachment.kind,
+                    path=result.path,
+                    trusted=_is_own_voice(message, attachment.kind),
+                )
+                caption = (message.caption or "").strip()
+                if caption:
+                    prompt = f"{caption}\n\n{prompt}"
+                await self._handle_prompt(
+                    chat_id=chat_id, thread_id=thread_id, user_id=user_id, prompt=prompt
+                )
+            finally:
+                # _handle_prompt снимает пометку сам; здесь — страховка на ранние выходы,
+                # иначе отказ на середине запер бы окно навсегда. discard идемпотентен.
+                self._busy.discard(busy_key)
+
     async def _on_unsupported(self, message: Message) -> None:
         """Тип сообщения, который движок пока не умеет (голос, видео, стикер, локация).
 
@@ -346,7 +466,8 @@ class TelegramBot:
         """
         if not self._guard(message):
             return
-        await self._reply(message, _UNSUPPORTED)
+        text = _UNSUPPORTED_WITH_VOICE if self._transcriber else _UNSUPPORTED
+        await self._reply(message, text)
 
     async def _on_callback(self, callback: CallbackQuery) -> None:
         """Нажатие кнопки-вкладки (§9).
@@ -444,6 +565,15 @@ class TelegramBot:
             )
         finally:
             self._busy.discard(busy_key)
+
+    def _speech_lock(self, chat_id: int, thread_id: int | None) -> asyncio.Lock:
+        """Замок речи для окна. Создаётся лениво: окон может быть много, замков — сколько нужно."""
+        key = self._router.surface_key(chat_id, thread_id)
+        lock = self._speech_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._speech_locks[key] = lock
+        return lock
 
     def _is_busy(self, chat_id: int, thread_id: int | None) -> bool:
         """Идёт ли прямо сейчас генерация в этом окне (chat:thread).
